@@ -5,12 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"testing"
 	"time"
 
@@ -163,11 +161,14 @@ func TestObservedAddressOrdering(t *testing.T) {
 func TestMovedPeerIsFoundThroughItsOwnHeartbeat(t *testing.T) {
 	desktop := startNode(t, "desktop")
 	raspi := startNode(t, "raspi")
-	pair(t, desktop, raspi)
-	for i := 1; i <= 4; i++ { // the roster now holds only dead addresses
-		if err := desktop.roster.Seen(raspi.ID(), net.JoinHostPort("127.0.0.1", strconv.Itoa(i)), time.Now()); err != nil {
-			t.Fatal(err)
-		}
+	// Start with persisted pairings, as after a restart. A live pairing
+	// handshake would start probes for the good route during this setup.
+	now := time.Now()
+	if err := desktop.roster.Pair(raspi.ID(), raspi.name, "127.0.0.1:1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := raspi.roster.Pair(desktop.ID(), desktop.name, desktop.MeshAddr(), now); err != nil {
+		t.Fatal(err)
 	}
 	if err := raspi.peers.refresh(t.Context(), desktop.ID()); err != nil {
 		t.Fatalf("raspi's heartbeat: %v", err)
