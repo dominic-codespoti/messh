@@ -14,6 +14,7 @@ import (
 	"messh/internal/gateway"
 	"messh/internal/grants"
 	"messh/internal/provider"
+	"messh/internal/provider/downloads"
 	"messh/internal/provider/filesprov"
 )
 
@@ -43,6 +44,10 @@ func (n *Node) startFiles() error {
 		return n.fileProviderDecision(c, ref, action)
 	}, func(c provider.Caller, requested, entry, action string) bool {
 		return n.fileGrantVisible(c.DeviceID, c.Agent, requested, entry, action)
+	}))
+	n.register(downloads.New(store, func(c provider.Caller, ref, action string) (bool, string) {
+		d := n.fileProviderDecision(c, ref, action)
+		return d.Allowed, d.Code
 	}))
 	n.rebuildTools()
 	n.gateway.AddTool(meshCopyTool(), n.files.meshCopy)

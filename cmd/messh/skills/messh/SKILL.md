@@ -97,8 +97,19 @@ Which schedules exist?
 
 Network trouble?
 
-`messh doctor --json` — checks node, interfaces, firewall, multicast, peers,
-each ok/warn/fail/unknown with a Fix list. Changes nothing.
+`messh status --check --json` (same as `messh doctor --json`) — checks node,
+interfaces, firewall, multicast, peers, each ok/warn/fail/unknown with a Fix
+list. Changes nothing. An unknown firewall verdict is not a failure and has no
+fix command: do not open or change firewall rules because of it.
+
+A failed route to one device? On the SENDING device run
+`messh status --check --peer NAME --json`. It reports, as separate facts, what
+discovery heard, whether this device lists NAME as paired, recorded contact,
+and one read-only authenticated `node_info` call (both builds when it
+succeeds; addresses withheld unless `--show-addresses`). Anything it did not
+verify says so, and the reverse direction is never inferred: run it on NAME for
+that. A successful probe is not permission to retry a side-effecting call whose
+outcome is unknown.
 
 ## Capability checks and job recipes
 Discover exact tools and schemas with `mesh_tools`; never guess arguments.

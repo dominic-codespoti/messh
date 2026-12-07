@@ -2,10 +2,12 @@
 package roster
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -53,6 +55,7 @@ type Roster struct {
 	mu        sync.Mutex
 	peers     map[string]*Peer
 	listeners []func()
+	dirty     bool // last save failed; retry even if the next list is unchanged
 }
 
 // Load reads the roster at path; a missing file yields an empty roster.
@@ -66,8 +69,13 @@ func Load(path string) (*Roster, error) {
 		return nil, err
 	}
 	var f file
-	if err := json.Unmarshal(data, &f); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&f); err != nil {
 		return nil, err
+	}
+	if len(bytes.Trim(data[dec.InputOffset():], " \t\r\n")) != 0 {
+		return nil, errors.New("unexpected data after peer roster")
 	}
 	for _, p := range f.Peers {
 		r.peers[p.ID] = p
@@ -164,9 +172,37 @@ func (r *Roster) SetTools(id string, tools []*mcp.Tool, at time.Time) error {
 		r.mu.Unlock()
 		return nil
 	}
+	if !p.ToolsFetched.IsZero() && sameTools(p.Tools, tools) {
+		if at.After(p.ToolsFetched) {
+			p.ToolsFetched = at
+		}
+		p.Tools = tools
+		defer r.mu.Unlock()
+		if r.dirty {
+			return r.save()
+		}
+		return nil
+	}
 	p.Tools = tools
 	p.ToolsFetched = at
 	return r.saveAndNotify()
+}
+
+// Compare the complete definitions, including schema and annotations. After
+// loading from disk, equivalent JSON can have different Go representations.
+func sameTools(stored, fresh []*mcp.Tool) bool {
+	if len(stored) == 0 || len(fresh) == 0 {
+		return len(stored) == len(fresh)
+	}
+	if reflect.DeepEqual(stored, fresh) {
+		return true
+	}
+	a, err := json.Marshal(stored)
+	if err != nil {
+		return false
+	}
+	b, err := json.Marshal(fresh)
+	return err == nil && bytes.Equal(a, b)
 }
 
 // SetWake stores the wakeable interfaces most recently fetched from a peer.
@@ -230,10 +266,11 @@ func (r *Roster) save() error {
 	}
 	slices.SortFunc(f.Peers, func(a, b *Peer) int { return strings.Compare(a.ID, b.ID) })
 	data, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return err
+	if err == nil {
+		err = state.WriteFileAtomic(r.path, append(data, '\n'), 0o600)
 	}
-	return state.WriteFileAtomic(r.path, append(data, '\n'), 0o600)
+	r.dirty = err != nil
+	return err
 }
 
 func pushAddr(addrs []string, addr string) []string {

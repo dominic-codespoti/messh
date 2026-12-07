@@ -41,16 +41,11 @@ var desktopNICs = []wol.Target{
 // test installs its own sender.
 func wakePair(t *testing.T, nics []wol.Target) (desktop, raspi *Node) {
 	t.Helper()
+	quietProbes(t)
 	desktop = startNode(t, "desktop")
 	raspi = startNode(t, "raspi")
 	for _, n := range []*Node{desktop, raspi} {
-		n.wakes.mu.Lock()
-		n.wakes.localTargets = func() ([]wol.Target, error) { return nics, nil }
-		n.wakes.send = func(context.Context, []wol.Target) (wol.Report, error) {
-			t.Error("unexpected magic packet")
-			return wol.Report{}, errors.New("sending is not allowed in this test")
-		}
-		n.wakes.mu.Unlock()
+		stubWake(t, n, nics)
 	}
 	pair(t, desktop, raspi)
 	// Each side fetches wake info only after its own first successful
@@ -60,13 +55,43 @@ func wakePair(t *testing.T, nics []wol.Target) (desktop, raspi *Node) {
 		b, _ := desktop.roster.Get(raspi.ID())
 		return !a.WakeFetched.IsZero() && !b.WakeFetched.IsZero()
 	})
-	waitFor(t, "fetches and refreshes to settle", func() bool {
-		for _, n := range []*Node{desktop, raspi} {
+	settleWake(t, desktop, raspi)
+	return desktop, raspi
+}
+
+// stubWake makes n report nics as its own and fail the test if it sends a
+// magic packet.
+func stubWake(t *testing.T, n *Node, nics []wol.Target) {
+	t.Helper()
+	n.wakes.mu.Lock()
+	defer n.wakes.mu.Unlock()
+	n.wakes.localTargets = func() ([]wol.Target, error) { return nics, nil }
+	n.wakes.send = func(context.Context, []wol.Target) (wol.Report, error) {
+		t.Error("unexpected magic packet")
+		return wol.Report{}, errors.New("sending is not allowed in this test")
+	}
+}
+
+// settleWake waits until each of the paired nodes has fetched the other's wake
+// info and nothing is in flight, so later contact is only what a test causes.
+func settleWake(t *testing.T, nodes ...*Node) {
+	t.Helper()
+	waitFor(t, "wake info to be learned and upkeep to settle", func() bool {
+		for _, n := range nodes {
+			for _, p := range n.roster.List() {
+				if p.WakeFetched.IsZero() {
+					return false
+				}
+			}
 			n.wakes.mu.Lock()
-			busy := len(n.wakes.fetching) + len(n.wakes.probing)
+			busy := len(n.wakes.fetching)
 			n.wakes.mu.Unlock()
 			n.peers.mu.Lock()
-			busy += len(n.peers.busy)
+			for _, m := range n.peers.maint {
+				if m.running {
+					busy++
+				}
+			}
 			n.peers.mu.Unlock()
 			if busy > 0 {
 				return false
@@ -74,7 +99,6 @@ func wakePair(t *testing.T, nics []wol.Target) (desktop, raspi *Node) {
 		}
 		return true
 	})
-	return desktop, raspi
 }
 
 func countProbes(n *Node) *atomic.Int32 {
@@ -185,11 +209,7 @@ func TestGoingToSleepSuppressesProbesUntilHeardAgain(t *testing.T) {
 	if n := probes.Load(); n != 1 {
 		t.Fatalf("probes after waking = %d, want 1", n)
 	}
-	waitFor(t, "probe to finish", func() bool {
-		raspi.wakes.mu.Lock()
-		defer raspi.wakes.mu.Unlock()
-		return len(raspi.wakes.probing) == 0
-	})
+	waitIdle(t, raspi, desktop.ID())
 
 	// Contact initiated by the peer clears it too.
 	putToSleep(t, desktop, raspi)

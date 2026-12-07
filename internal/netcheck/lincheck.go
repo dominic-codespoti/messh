@@ -68,7 +68,7 @@ func LinuxChecks(f LinuxFirewall, ifaces []Iface) []Check {
 		out = append(out, Check{ID: "iface", Status: Fail, Finding: "no LAN interface is up with an IPv4 address"})
 	}
 	t := f.Target()
-	fix := LinuxAllowCommands(t, lanPrefixes(ifaces))
+	var fix []string
 
 	type verdict func(proto string) (string, bool)
 	var (
@@ -131,12 +131,14 @@ func LinuxChecks(f LinuxFirewall, ifaces []Iface) []Check {
 		switch {
 		case judge == nil:
 			c.Status, c.Finding = Unknown, reason
-			c.Fix = fix
 		default:
 			if why, ok := judge(p.proto); ok {
 				c.Status, c.Finding = OK, "allowed: "+why
 			} else {
 				c.Status, c.Finding = Fail, fmt.Sprintf("%s (%s %d) not allowed by %s", p.what, p.proto, MeshPort, t.Tool)
+				if fix == nil {
+					fix = LinuxAllowCommands(t, lanPrefixes(ifaces))
+				}
 				c.Fix = fix
 			}
 		}

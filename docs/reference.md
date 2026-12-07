@@ -210,6 +210,8 @@ The mode change applies on the agent's next request.
 | `mesh_wake {device, wait_seconds?}` | wake a sleeping device with Wake-on-LAN and wait (default 60 s, max 300) until it answers: state before (online/asleep/offline), awake, MACs used (partly masked), packets sent and routes, seconds to wake (not per-device, see Wake-on-LAN) |
 | `mesh_schedule` / `mesh_schedules` / `mesh_unschedule` / `mesh_schedule_pause` / `mesh_schedule_run_now` | run a device's tool later or repeatedly, waking the device first; read the results afterwards (not per-device, see Scheduling) |
 | `<device>__files_list` / `files_stat` / `files_mkdir` / `files_delete` | browse and tidy the device's `ws/` and `artifacts/` |
+| `<device>__file_download` | save one managed file to the receiving user's Downloads; never opens or replaces an existing file |
+| `<device>__clipboard_set` | replace the receiving desktop's clipboard with plain text; never reads, syncs, or pastes |
 | `<device>__browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` / ... | drive a web browser on the device; each website needs the owner's approval (see Browser) |
 | `<device>__browser_status` | whether the browser tools work on the device; never starts the browser |
 
@@ -491,6 +493,26 @@ Named refs may include a device prefix. Files stream over the pinned mesh connec
 
 Peers cannot write into `artifacts/`. Symlinks, junctions and special files
 inside the two directories are never followed or served.
+
+To deliver a file to a user's Downloads, first call `mesh_copy` with, for
+example, `{"from":"pi:ws/out/report.pdf","to":"laptop:ws/inbox/report.pdf"}`.
+Then call `file_download` on `laptop`, passing the copy result's `dest_ref`
+as `ref` and its `sha256` unchanged. This requires source read access and
+target approval (or trust). The receiver needs an existing Downloads folder
+but no graphical session. If the bytes change or the name already exists,
+nothing is published.
+
+For clipboard text, call `clipboard_set` on the receiving device with
+`{"text":"Ready to review"}`. This replaces its current clipboard only;
+it doesn't type into an application. The tool accepts 1–65,536 UTF-8 bytes
+with no NUL. On Linux the receiving node needs access to the graphical
+session and `wl-copy` (Wayland) or `xclip`/`xsel` (X11). A headless Pi can
+send text but has no desktop clipboard to receive it.
+
+If a paired device is visible but won't accept calls, run
+`messh status --check --peer NAME` **on the sender**. A successful probe
+verifies that direction only. It doesn't grant permission to change the
+clipboard or save a file.
 
 ## Scheduling
 

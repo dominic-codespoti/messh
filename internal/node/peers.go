@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -26,14 +30,24 @@ type peerSet struct {
 	connecting sync.Map // peer ID → *sync.Mutex; one session creation per peer at a time
 	mu         sync.Mutex
 	conns      map[string]*peerConn
-	contact    map[string]time.Time // last verified contact per peer
-	busy       map[string]bool      // tool refresh in flight
+	contact    map[string]time.Time  // last verified contact per peer
+	maint      map[string]*peerMaint // upkeep state per peer; see peer_maintenance.go
+	observed   map[string]observedAddr
+	clock      atomic.Pointer[func() time.Time] // replaced by tests; nil means time.Now
+}
+
+// observedAddr is where a paired peer's authenticated request last came from,
+// with the peer's advertised listening port. It lives in memory only: it
+// becomes part of the roster when a connection to it succeeds (see withPeer).
+type observedAddr struct {
+	addr string
+	bad  bool // a connection attempt failed; try it last until the address changes
 }
 
 type peerConn struct {
 	addr      string
 	session   *mcp.ClientSession
-	transport *http.Transport
+	transport *meshTransport
 }
 
 // peerCallError distinguishes a definitive JSON-RPC rejection from transport failure.
@@ -56,10 +70,14 @@ func newPeerSet(n *Node) *peerSet {
 		client:  mcp.NewClient(&mcp.Implementation{Name: "messh", Version: n.build.Version}, nil),
 		conns:   map[string]*peerConn{},
 		contact: map[string]time.Time{},
-		busy:    map[string]bool{},
+		maint:   map[string]*peerMaint{},
+
+		observed: map[string]observedAddr{},
 	}
 }
 
+// markContact records verified contact. Probe backoff (see probePeer) ends
+// when the contact is newer than the last failed probe.
 func (ps *peerSet) markContact(id string, at time.Time) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -75,20 +93,89 @@ func (ps *peerSet) lastContact(id string) time.Time {
 }
 
 // candidates lists addresses to try: a fresh discovery sighting first, then
-// addresses that worked before.
+// the address the peer's own authenticated requests came from when that is
+// news (a DHCP move discovery has not reported), then addresses that worked
+// before. An observed address the roster already knows goes right behind the
+// roster's first one, so a deliberately preferred address stays first. One
+// that failed to connect goes last.
 func (ps *peerSet) candidates(id string) []string {
 	var out []string
-	if s, ok := ps.n.sighting(id); ok && time.Since(s.Seen) < onlineWindow {
-		out = append(out, s.Addr.String())
-	}
-	if p, ok := ps.n.roster.Get(id); ok {
-		for _, a := range p.Addrs {
-			if !slices.Contains(out, a) {
-				out = append(out, a)
-			}
+	add := func(a string) {
+		if a != "" && !slices.Contains(out, a) {
+			out = append(out, a)
 		}
 	}
+	if s, ok := ps.n.sighting(id); ok && time.Since(s.Seen) < onlineWindow {
+		add(s.Addr.String())
+	}
+	var known []string
+	if p, ok := ps.n.roster.Get(id); ok {
+		known = p.Addrs
+	}
+	ps.mu.Lock()
+	obs, seen := ps.observed[id]
+	ps.mu.Unlock()
+	if seen && !obs.bad && !slices.Contains(known, obs.addr) {
+		add(obs.addr)
+	}
+	for i, a := range known {
+		add(a)
+		if i == 0 && seen && !obs.bad {
+			add(obs.addr)
+		}
+	}
+	if seen {
+		add(obs.addr)
+	}
 	return out
+}
+
+// observe records where an authenticated request from paired peer id came
+// from. The host is the connection's source IP, which a peer cannot choose
+// without also holding the connection; the port is the listening port it
+// advertises, or, from a version that does not advertise one, the port of the
+// address the roster already holds. The source port of the connection is
+// never used. Nothing is written to disk: the address only suggests where to
+// connect, and a pinned TLS connection decides whether it is the peer.
+func (ps *peerSet) observe(id string, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return
+	}
+	var port int
+	if v := r.Header.Get(hdrListenPort); v != "" {
+		if port, err = strconv.Atoi(v); err != nil || port < 1 || port > 65535 {
+			return
+		}
+	} else if p, ok := ps.n.roster.Get(id); ok && len(p.Addrs) > 0 {
+		_, v, _ := net.SplitHostPort(p.Addrs[0])
+		if port, err = strconv.Atoi(v); err != nil {
+			return
+		}
+	} else {
+		return
+	}
+	addr := net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(port))
+	ps.mu.Lock()
+	if ps.observed[id].addr != addr {
+		ps.observed[id] = observedAddr{addr: addr}
+	}
+	ps.mu.Unlock()
+}
+
+// connected records the outcome of connecting to addr, so an observed address
+// that does not work stops being tried first.
+func (ps *peerSet) connected(id, addr string, ok bool) {
+	ps.mu.Lock()
+	if o, found := ps.observed[id]; found && o.addr == addr && o.bad == ok {
+		o.bad = !ok
+		ps.observed[id] = o
+	}
+	ps.mu.Unlock()
 }
 
 func (ps *peerSet) session(ctx context.Context, id, addr string) (*mcp.ClientSession, error) {
@@ -122,21 +209,36 @@ func (ps *peerSet) session(ctx context.Context, id, addr string) (*mcp.ClientSes
 	return cs, nil
 }
 
-func (ps *peerSet) drop(id string) {
+func (ps *peerSet) drop(id string) { ps.dropSession(id, nil) }
+
+// A failed call must not discard a replacement session opened concurrently.
+func (ps *peerSet) dropSession(id string, failed *mcp.ClientSession) {
 	ps.mu.Lock()
-	c, ok := ps.conns[id]
+	c := ps.conns[id]
+	if c == nil || (failed != nil && failed != c.session) {
+		ps.mu.Unlock()
+		return
+	}
 	delete(ps.conns, id)
 	ps.mu.Unlock()
-	if ok {
-		c.close()
-	}
+	c.close()
 }
 
 func (ps *peerSet) forget(id string) {
-	ps.drop(id)
 	ps.mu.Lock()
 	delete(ps.contact, id)
+	delete(ps.observed, id)
+	var cancel context.CancelFunc
+	if m := ps.maint[id]; m != nil {
+		cancel = m.cancel
+	}
+	delete(ps.maint, id)
 	ps.mu.Unlock()
+	if cancel != nil {
+		cancel() // before drop: closing a session waits for its requests in flight
+	}
+	ps.drop(id)
+	ps.connecting.Delete(id)
 }
 
 func (ps *peerSet) closeAll() {
@@ -149,36 +251,47 @@ func (ps *peerSet) closeAll() {
 	}
 }
 
-// withPeer runs fn against the first candidate address that works. A
-// JSON-RPC error means the peer answered, so it is returned without trying
-// other addresses.
+// The SDK also uses JSON-RPC errors to signal local session/transport
+// closure. Those do not establish that the peer rejected or ran a tool.
+func transportRPCError(e *jsonrpc.Error) bool {
+	return e.Code == -32003 || e.Code == -32004 || e.Code == -32005
+}
+
+// withPeer may try several addresses to establish a session, but invokes fn
+// at most once. After dispatch even an EOF can mean a write already ran.
 func (ps *peerSet) withPeer(ctx context.Context, id string, fn func(*mcp.ClientSession) error) (addr string, tried []string, err error) {
 	tried = ps.candidates(id)
 	if len(tried) == 0 {
 		return "", nil, errors.New("no known address yet; it appears once discovery hears the device or after pairing")
 	}
-	for _, a := range tried {
+	for i, a := range tried {
 		var s *mcp.ClientSession
 		s, err = ps.session(ctx, id, a)
+		if err != nil {
+			if ctx.Err() != nil {
+				return "", tried[:i+1], ctx.Err()
+			}
+			ps.connected(id, a, false)
+			ps.n.log.Debug("peer address failed", "peer", identity.Short(id), "addr", a, "error", err)
+			continue
+		}
+
+		err = fn(s)
 		if err == nil {
-			err = fn(s)
+			now := time.Now()
+			ps.markContact(id, now)
+			ps.connected(id, a, true)
+			if serr := ps.n.roster.Seen(id, a, now); serr != nil {
+				ps.n.log.Warn("save peer address", "error", serr)
+			}
+		} else if ctx.Err() == nil {
 			var rpcErr *jsonrpc.Error
-			if err == nil || errors.As(err, &rpcErr) {
-				if err == nil {
-					now := time.Now()
-					ps.markContact(id, now)
-					if serr := ps.n.roster.Seen(id, a, now); serr != nil {
-						ps.n.log.Warn("save peer address", "error", serr)
-					}
-				}
-				return a, tried, err
+			if !errors.As(err, &rpcErr) || transportRPCError(rpcErr) {
+				ps.connected(id, a, false)
+				ps.dropSession(id, s)
 			}
 		}
-		if ctx.Err() != nil {
-			return "", tried, ctx.Err()
-		}
-		ps.n.log.Debug("peer address failed", "peer", identity.Short(id), "addr", a, "error", err)
-		ps.drop(id)
+		return a, tried[:i+1], err
 	}
 	return "", tried, err
 }
@@ -193,7 +306,7 @@ func (ps *peerSet) call(ctx context.Context, id, tool string, args json.RawMessa
 		params.Arguments = args
 	}
 	var res *mcp.CallToolResult
-	_, tried, err := ps.withPeer(ctx, id, func(s *mcp.ClientSession) error {
+	addr, tried, err := ps.withPeer(ctx, id, func(s *mcp.ClientSession) error {
 		var err error
 		res, err = s.CallTool(ctx, params)
 		return err
@@ -204,57 +317,21 @@ func (ps *peerSet) call(ctx context.Context, id, tool string, args json.RawMessa
 		}
 		var rpcErr *jsonrpc.Error
 		if errors.As(err, &rpcErr) {
+			if transportRPCError(rpcErr) {
+				return provider.ErrorResult("no confirmed response from %s for %s: %s", p.Name, tool, rpcErr.Message), nil
+			}
 			return provider.ErrorResult("%s rejected %s: %s", p.Name, tool, rpcErr.Message), nil
 		}
 		// The SDK reports non-2xx statuses by their status text.
 		if strings.Contains(err.Error(), http.StatusText(http.StatusForbidden)) {
 			return provider.ErrorResult("%s refused the call: it no longer lists %s as paired (pair them again)", p.Name, ps.n.name), nil
 		}
+		if addr != "" {
+			return provider.ErrorResult("no confirmed response from %s for %s: %v", p.Name, tool, err), nil
+		}
 		return provider.ErrorResult("%s is unreachable (tried %s): %v", p.Name, strings.Join(tried, ", "), err), nil
 	}
 	return res, nil
-}
-
-// refresh fetches the peer's tool list, which also verifies it is reachable.
-func (ps *peerSet) refresh(ctx context.Context, id string) error {
-	var tools []*mcp.Tool
-	_, _, err := ps.withPeer(ctx, id, func(s *mcp.ClientSession) error {
-		tools = tools[:0]
-		for t, err := range s.Tools(ctx, nil) {
-			if err != nil {
-				return err
-			}
-			tools = append(tools, t)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return ps.n.roster.SetTools(id, tools, time.Now())
-}
-
-// refreshAsync starts a refresh unless one is already running for the peer.
-func (ps *peerSet) refreshAsync(id string) {
-	ps.mu.Lock()
-	if ps.busy[id] {
-		ps.mu.Unlock()
-		return
-	}
-	ps.busy[id] = true
-	ps.mu.Unlock()
-	ps.n.goRun(func() {
-		defer func() {
-			ps.mu.Lock()
-			delete(ps.busy, id)
-			ps.mu.Unlock()
-		}()
-		ctx, cancel := context.WithTimeout(ps.n.ctx, 10*time.Second)
-		defer cancel()
-		if err := ps.refresh(ctx, id); err != nil && ps.n.ctx.Err() == nil {
-			ps.n.log.Debug("peer refresh failed", "peer", identity.Short(id), "error", err)
-		}
-	})
 }
 
 // refreshSoon retries a refresh a few times after pairing, while the other
@@ -291,15 +368,8 @@ func (ps *peerSet) callRaw(ctx context.Context, id, tool string, args json.RawMe
 		var callErr error
 		res, callErr = s.CallTool(ctx, params)
 		var rpcErr *jsonrpc.Error
-		if errors.As(callErr, &rpcErr) {
-			switch rpcErr.Code {
-			case -32003, -32004, -32005:
-				// The SDK uses these private codes for client/server closure and
-				// transport rejection; they do not confirm a target tool response.
-				return callErr
-			default:
-				return &peerCallError{err: callErr, response: true}
-			}
+		if errors.As(callErr, &rpcErr) && !transportRPCError(rpcErr) {
+			return &peerCallError{err: callErr, response: true}
 		}
 		return callErr
 	})

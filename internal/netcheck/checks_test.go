@@ -153,13 +153,10 @@ func TestLinuxChecks(t *testing.T) {
 	wantCheck(t, checks, "firewall TCP 7519", OK)
 	wantCheck(t, checks, "firewall UDP 7519", OK)
 
-	ufwFix := []string{
-		"sudo ufw allow from 192.168.1.0/24 to any port 7519 proto tcp",
-		"sudo ufw allow from 192.168.1.0/24 to any port 7519 proto udp",
-	}
 	checks = LinuxChecks(LinuxFirewall{UFWInstalled: true, UFWActive: true, UFWNote: "ERROR: You need to be root to run this script"}, ifaces)
 	wantCheck(t, checks, "firewall", Unknown)
-	wantCheck(t, checks, "firewall TCP 7519", Unknown, ufwFix...)
+	wantCheck(t, checks, "firewall TCP 7519", Unknown)
+	wantCheck(t, checks, "firewall UDP 7519", Unknown)
 
 	zone, _ := ParseFirewalld("home (active)\n  target: default\n  interfaces: wlan0\n  ports: 22/tcp\n")
 	checks = LinuxChecks(LinuxFirewall{FirewalldRunning: true, Firewalld: []FirewalldZone{zone}}, ifaces)
@@ -173,9 +170,7 @@ func TestLinuxChecks(t *testing.T) {
 
 	checks = LinuxChecks(LinuxFirewall{NftInstalled: true, NftNote: "Operation not permitted"}, ifaces)
 	wantCheck(t, checks, "firewall", Unknown)
-	wantCheck(t, checks, "firewall UDP 7519", Unknown,
-		"sudo nft insert rule inet filter input ip saddr 192.168.1.0/24 tcp dport 7519 accept",
-		"sudo nft insert rule inet filter input ip saddr 192.168.1.0/24 udp dport 7519 accept")
+	wantCheck(t, checks, "firewall UDP 7519", Unknown)
 
 	checks = LinuxChecks(LinuxFirewall{NftInstalled: true, NftRead: true}, ifaces)
 	wantCheck(t, checks, "firewall TCP 7519", OK)
@@ -231,7 +226,7 @@ func TestMeshChecks(t *testing.T) {
 		t.Errorf("discovery finding: %s", c.Finding)
 	}
 	wantCheck(t, checks, "peer pi", OK)
-	c = wantCheck(t, checks, "peer laptop", Warn, "on laptop: messh doctor")
+	c = wantCheck(t, checks, "peer laptop", Warn, "on laptop: messh status --check")
 	if !strings.Contains(c.Finding, "never") || !strings.Contains(c.Finding, "192.168.1.60:7519") {
 		t.Errorf("offline finding: %s", c.Finding)
 	}
@@ -299,5 +294,13 @@ func TestRender(t *testing.T) {
 	}
 	if !strings.HasSuffix(b.String(), "\nNo fixes needed.\n") {
 		t.Errorf("no-fix render: %q", b.String())
+	}
+
+	b.Reset()
+	if err := (Report{Checks: []Check{{ID: "firewall", Status: Unknown, Finding: "check with: sudo ufw status verbose"}}}).Render(&b); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(b.String(), "No fixes needed") || !strings.Contains(b.String(), "sudo ufw status verbose") {
+		t.Errorf("unknown firewall treated as all clear or next check lost: %q", b.String())
 	}
 }

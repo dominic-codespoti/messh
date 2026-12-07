@@ -52,7 +52,6 @@ type wakeState struct {
 	heard    map[string]time.Time
 	hinted   map[string]time.Time
 	fails    map[string]probeFail
-	probing  map[string]bool
 	fetching map[string]bool
 	fetchTry map[string]time.Time
 
@@ -75,7 +74,6 @@ func newWakeState() *wakeState {
 		heard:        map[string]time.Time{},
 		hinted:       map[string]time.Time{},
 		fails:        map[string]probeFail{},
-		probing:      map[string]bool{},
 		fetching:     map[string]bool{},
 		fetchTry:     map[string]time.Time{},
 		localTargets: wol.LocalTargets,
@@ -213,11 +211,18 @@ func (n *Node) noteSighting(p roster.Peer, s discovery.Sighting) bool {
 	return true
 }
 
-// probePeer re-verifies a peer in the background (a tool refresh) unless it is
-// asleep or its recent probes failed. Failures back off exponentially up to
-// maxProbeBackoff, so a peer that slept without telling anyone is not
-// hammered: with wake-on-pattern NICs every probe could wake it or keep it awake.
-func (n *Node) probePeer(id string) {
+// probePeer is background upkeep of a peer that is due for at least a ping
+// (see peerSet.probe): it ends in a ping, or in a full tool refresh when one
+// is owed. probeIfOwed does only what is owed, which may be nothing.
+//
+// Neither runs for a peer that is asleep or whose recent probes failed.
+// Failures back off exponentially up to maxProbeBackoff, so a peer that slept
+// without telling anyone is not hammered: with wake-on-pattern NICs every
+// probe could wake it or keep it awake. Contact from the peer ends the backoff.
+func (n *Node) probePeer(id string)   { n.probeBackground(id, maintPing) }
+func (n *Node) probeIfOwed(id string) { n.probeBackground(id, 0) }
+
+func (n *Node) probeBackground(id string, atLeast maintKind) {
 	p, ok := n.roster.Get(id)
 	if !ok {
 		return
@@ -233,37 +238,40 @@ func (n *Node) probePeer(id string) {
 		delete(ws.fails, id) // it made contact since: back to normal
 		f = probeFail{}
 	}
-	if ws.probing[id] || time.Now().Before(f.next) {
+	if time.Now().Before(f.next) {
 		ws.mu.Unlock()
 		return
 	}
-	ws.probing[id] = true
 	hook := ws.onProbe
 	ws.mu.Unlock()
+	began := time.Now()
+	if !n.peers.probe(id, atLeast, func(err error) { n.probed(id, began, err) }) {
+		return
+	}
 	if hook != nil {
 		hook(id)
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(n.ctx, 10*time.Second)
-		err := n.peers.refresh(ctx, id)
-		cancel()
-		ws.mu.Lock()
-		defer ws.mu.Unlock()
-		delete(ws.probing, id)
-		if n.ctx.Err() != nil {
-			return
-		}
-		if err == nil {
-			delete(ws.fails, id)
-			return
-		}
-		f := ws.fails[id]
-		f.count++
-		f.at = time.Now()
-		f.next = f.at.Add(probeBackoff(f.count))
-		ws.fails[id] = f
-		n.log.Debug("peer probe failed", "peer", identity.Short(id), "failures", f.count, "next_in", probeBackoff(f.count), "error", err)
-	}()
+}
+
+// probed records how a background probe that began at began ended.
+func (n *Node) probed(id string, began time.Time, err error) {
+	if n.ctx.Err() != nil {
+		return
+	}
+	calledUs := n.peers.lastContact(id).After(began) // it called us meanwhile: not down
+	ws := n.wakes
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if err == nil || calledUs {
+		delete(ws.fails, id)
+		return
+	}
+	f := ws.fails[id]
+	f.count++
+	f.at = time.Now()
+	f.next = f.at.Add(probeBackoff(f.count))
+	ws.fails[id] = f
+	n.log.Debug("peer probe failed", "peer", identity.Short(id), "failures", f.count, "next_in", probeBackoff(f.count), "error", err)
 }
 
 // beforePeerCall applies sleep state to an explicit tool call. With
