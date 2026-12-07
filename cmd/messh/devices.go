@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,26 +51,35 @@ func init() {
 	})
 	add(&Command{
 		Name:    "status",
-		Summary: "show the running node's status",
-		Output:  `{id, name, version, build: {version, commit, channel, build}, mesh, local, started} (started is RFC 3339; build.build is an unsigned integer)`,
+		Summary: "show the running node's status; --check diagnoses the network",
+		Help: "Default: the running node's name, ID, version, mesh address and local address. Needs the running node.\n" +
+			"--check instead runs the read-only diagnostics of the node, network interfaces, firewall, multicast and peers, the same as `messh doctor`. " +
+			"Each check is ok, warn, fail or unknown with a one-line finding, followed by the Fix: commands; a firewall that could not be read is unknown and gets no fix command. " +
+			"It also works with the node stopped (OS checks only) and exits 1 when a check fails.\n" +
+			"--check --peer NAME, run on the sending device, diagnoses the path from this device to the paired device NAME: what this node has heard on the LAN (discovery), " +
+			"whether this device lists NAME as paired, what the node has recorded of contact with it, and one harmless read-only authenticated node_info call, with both builds " +
+			"when the call succeeds. Each check says what it observed or recorded and what it did not verify; the reverse direction is not tested (run it on NAME). " +
+			"Addresses are withheld unless --show-addresses is given. NAME is a handle, name or ID (prefix of 4+ characters), as for `messh call`. It changes nothing.",
+		Output: `{id, name, version, build: {version, commit, channel, build}, mesh, local, started} (started is RFC 3339; build.build is an unsigned integer); ` +
+			`with --check: the netcheck report {host, os, program, checks[{id, status, finding, fix[]}]}; ` +
+			`with --check --peer: {host, os, peer, direction, reverse, local: {name, id, version, build}, remote: {name, id, version?, build?, addresses[]? (only with --show-addresses)}, ` +
+			`verified (an authenticated node_info call answered with the peer's own ID), checks[{id, status, finding, fix[]}]} (checks: node, discovery, pairing, reachability, call node_info, builds; ` +
+			`remote.version and remote.build only when the peer reported them; exits 1 when a check fails)`,
+		Flags: func(fs *flag.FlagSet) {
+			fs.Bool("check", false, "run the read-only network diagnostics and print fixes instead")
+			fs.String("peer", "", "with --check: diagnose the path from this device to paired device `NAME` with one read-only node_info call")
+			fs.Bool("show-addresses", false, "with --peer: include the peer's network addresses in the report")
+			fs.Duration("timeout", 15*time.Second, "with --peer: give up after `DURATION`")
+		},
+		Waits: "with --check --peer: up to --timeout for the peer to answer",
 		Examples: []string{
 			"messh status",
 			"messh status --json",
+			"messh status --check",
+			"messh status --check --peer desktop",
+			"messh status --check --peer desktop --json",
 		},
-		Run: func(c *Context) error {
-			cl, _, err := c.Node()
-			if err != nil {
-				return err
-			}
-			var st control.Status
-			if err := cl.Do(context.Background(), http.MethodGet, "/v1/status", nil, &st); err != nil {
-				return err
-			}
-			return c.Emit(st, func(w io.Writer) {
-				fmt.Fprintf(w, "name     %s\nid       %s\nversion  %s\nmesh     %s\nagents   http://%s/mcp\nup since %s\n",
-					st.Name, st.ID, st.Version, st.Mesh, st.Local, st.Started.Format(time.DateTime))
-			})
-		},
+		Run: runStatus,
 	})
 	add(&Command{
 		Name:    "peers",
@@ -228,4 +238,35 @@ func localMCPURL(paths state.Paths) string {
 		return "http://" + run.Local + "/mcp"
 	}
 	return "http://" + node.DefaultLocalAddr + "/mcp"
+}
+
+func runStatus(c *Context) error {
+	if c.Bool("check") {
+		if c.String("peer") != "" {
+			return runPeerCheck(c)
+		}
+		for _, f := range []string{"peer", "show-addresses", "timeout"} {
+			if c.Set(f) {
+				return usageErrorf("--%s needs --peer NAME", f)
+			}
+		}
+		return runNetworkCheck(c, "messh status --check")
+	}
+	for _, f := range []string{"peer", "show-addresses", "timeout"} {
+		if c.Set(f) {
+			return usageErrorf("--%s works only with --check --peer NAME", f)
+		}
+	}
+	cl, _, err := c.Node()
+	if err != nil {
+		return err
+	}
+	var st control.Status
+	if err := cl.Do(context.Background(), http.MethodGet, "/v1/status", nil, &st); err != nil {
+		return err
+	}
+	return c.Emit(st, func(w io.Writer) {
+		fmt.Fprintf(w, "name     %s\nid       %s\nversion  %s\nmesh     %s\nagents   http://%s/mcp\nup since %s\n",
+			st.Name, st.ID, st.Version, st.Mesh, st.Local, st.Started.Format(time.DateTime))
+	})
 }

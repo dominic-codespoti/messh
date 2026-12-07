@@ -59,7 +59,7 @@ type Check struct {
 	Fix     []string `json:"fix,omitempty"`
 }
 
-// Report is the result of `messh doctor`.
+// Report is the result of `messh status --check`.
 type Report struct {
 	Host    string  `json:"host"`
 	OS      string  `json:"os"`
@@ -129,7 +129,11 @@ func (r Report) Render(w io.Writer) error {
 	}
 	fixes := r.Fixes()
 	if len(fixes) == 0 {
-		_, err := fmt.Fprintln(w, "\nNo fixes needed.")
+		message := "No fixes needed."
+		if r.Worst() != OK {
+			message = "No fix commands suggested. See the findings above."
+		}
+		_, err := fmt.Fprintln(w, "\n"+message)
 		return err
 	}
 	if _, err := fmt.Fprintln(w, "\nFix:"); err != nil {

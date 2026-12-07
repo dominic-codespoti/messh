@@ -31,6 +31,7 @@ import (
 	"messh/internal/identity"
 	"messh/internal/jobs"
 	"messh/internal/provider"
+	"messh/internal/provider/clipboard"
 	"messh/internal/provider/nodeinfo"
 	"messh/internal/roster"
 	"messh/internal/state"
@@ -47,6 +48,10 @@ const (
 	toolsMaxAge   = 2 * time.Minute  // refetch peer tool lists older than this (services come and go)
 	sightingTTL   = 10 * time.Minute
 )
+
+// firstProbeDelay is how long after start the first upkeep pass runs; tests
+// lengthen it so their own probes are the only ones.
+var firstProbeDelay = time.Second
 
 // Options configures a node.
 type Options struct {
@@ -72,6 +77,7 @@ type Node struct {
 	started     time.Time
 	executable  string
 	maintenance maintenanceState
+	announcer   toolAnnouncer
 
 	roster     *roster.Roster
 	gateway    *gateway.Gateway
@@ -221,6 +227,7 @@ func Start(ctx context.Context, opts Options) (*Node, error) {
 		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
 	})
 	n.register(&nodeinfo.Provider{DeviceID: id.ID, DeviceName: name, Build: n.build})
+	n.register(clipboard.New())
 	if err := n.startGrants(); err != nil {
 		cancel()
 		meshLn.Close()
@@ -424,11 +431,7 @@ func (n *Node) onSighting(s discovery.Sighting) {
 	if !n.noteSighting(p, s) {
 		return // going to sleep: no probe
 	}
-	quiet := time.Since(n.peers.lastContact(s.ID)) > probeInterval
-	stale := p.ToolsFetched.IsZero() || time.Since(p.ToolsFetched) > toolsMaxAge
-	if quiet || stale {
-		n.probePeer(s.ID)
-	}
+	n.probeIfOwed(s.ID)
 }
 
 func (n *Node) sighting(id string) (discovery.Sighting, bool) {
@@ -450,7 +453,7 @@ func (n *Node) sightingList() []discovery.Sighting {
 }
 
 func (n *Node) maintain() {
-	first := time.NewTimer(time.Second)
+	first := time.NewTimer(firstProbeDelay)
 	defer first.Stop()
 	tick := time.NewTicker(probeInterval)
 	defer tick.Stop()
@@ -462,13 +465,12 @@ func (n *Node) maintain() {
 		case <-tick.C:
 		}
 		now := time.Now()
+		paired := map[string]bool{}
 		for _, p := range n.roster.List() {
-			quiet := now.Sub(n.peers.lastContact(p.ID)) > probeInterval
-			stale := p.ToolsFetched.IsZero() || now.Sub(p.ToolsFetched) > toolsMaxAge
-			if quiet || stale {
-				n.probePeer(p.ID) // skips asleep peers and backs off failing ones
-			}
+			paired[p.ID] = true
+			n.probeIfOwed(p.ID) // skips asleep peers and backs off failing ones
 		}
+		n.peers.prune(paired)
 		n.pairing.gc(now)
 		n.sightMu.Lock()
 		for id, s := range n.sightings {

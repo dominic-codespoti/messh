@@ -28,6 +28,12 @@ const (
 	hdrPeerName = "Messh-Peer-Name"
 )
 
+// hdrListenPort is the one header peers add to every request they send: the
+// port their mesh listener is on. requirePeer reads it for the observed
+// address of the caller (see peerSet.observe) and removes it; versions that
+// do not send it are handled by falling back to the roster's port.
+const hdrListenPort = "Messh-Listen-Port"
+
 // metaAgent carries the calling agent's name in tools/call _meta.
 const metaAgent = "messh/agent"
 
@@ -57,15 +63,34 @@ func (n *Node) pinnedTLS(peerID string) *tls.Config {
 	}
 }
 
-func (n *Node) pinnedTransport(peerID string) *http.Transport {
-	return &http.Transport{
+func (n *Node) pinnedTransport(peerID string) *meshTransport {
+	return &meshTransport{n: n, Transport: &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
 		TLSClientConfig:     n.pinnedTLS(peerID),
 		TLSHandshakeTimeout: 5 * time.Second,
 		ForceAttemptHTTP2:   true,
 		IdleConnTimeout:     90 * time.Second,
 		MaxIdleConnsPerHost: 2,
+	}}
+}
+
+// meshTransport is a pinned transport that tells the peer which port this
+// node listens on, so the peer can find it again after its address changes.
+type meshTransport struct {
+	*http.Transport
+	n *Node
+}
+
+func (t *meshTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	// A shallow copy: Request.Clone would copy the Trailer map that a streamed
+	// body fills in while it is sent.
+	c := *r
+	if c.Header = r.Header.Clone(); c.Header == nil {
+		c.Header = http.Header{}
 	}
+	r = &c
+	r.Header.Set(hdrListenPort, strconv.Itoa(t.n.meshPort()))
+	return t.Transport.RoundTrip(r)
 }
 
 func (n *Node) meshHandler() http.Handler {
@@ -117,6 +142,8 @@ func (n *Node) requirePeer(next http.Handler) http.Handler {
 		}
 		r.Header.Del(hdrPeerID)
 		r.Header.Del(hdrPeerName)
+		n.peers.observe(p.ID, r)
+		r.Header.Del(hdrListenPort)
 		r.Header.Set(hdrPeerID, p.ID)
 		r.Header.Set(hdrPeerName, p.Name)
 		n.peers.markContact(p.ID, time.Now())

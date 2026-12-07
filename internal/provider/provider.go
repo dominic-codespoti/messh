@@ -24,6 +24,8 @@ const (
 	// ClassBrowser marks tools that drive a web browser on the device (view
 	// or act on pages), approved per website.
 	ClassBrowser Class = "browser"
+	// ClassDesktop marks writes to the user's desktop clipboard or Downloads.
+	ClassDesktop Class = "desktop"
 )
 
 // Approval describes a gated call to the person who must allow it. Providers

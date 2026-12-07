@@ -144,7 +144,7 @@ func discoveryCheck(n Node, now time.Time) Check {
 		c.Status, c.Finding = Warn, fmt.Sprintf("no announcement in the last %s (last one %s ago): UDP %d multicast from peers is not arriving",
 			heardWindow, now.Sub(last).Round(time.Second), MeshPort)
 	case len(n.Peers) > 0:
-		c.Status, c.Finding = Warn, fmt.Sprintf("no announcement ever received although %d device(s) are paired: this firewall or the Wi-Fi drops UDP %d multicast, or the node runs with --no-discovery; run `messh doctor` on the other devices too",
+		c.Status, c.Finding = Warn, fmt.Sprintf("no announcement ever received although %d device(s) are paired: this firewall or the Wi-Fi drops UDP %d multicast, or the node runs with --no-discovery; run `messh status --check` on the other devices too",
 			len(n.Peers), MeshPort)
 	default:
 		c.Status, c.Finding = Warn, "no other messh device heard yet (start `messh node` on another device on this LAN)"
@@ -175,7 +175,7 @@ func peerChecks(n Node, now time.Time) []Check {
 			c.Status, c.Finding = OK, fmt.Sprintf("online, last contact %s, %s", last, addrs)
 		} else {
 			c.Status, c.Finding = Warn, fmt.Sprintf("offline, last contact %s, addresses %s", last, addrs)
-			c.Fix = []string{"on " + p.Name + ": messh doctor"}
+			c.Fix = []string{"on " + p.Name + ": messh status --check"}
 		}
 		out = append(out, c)
 	}

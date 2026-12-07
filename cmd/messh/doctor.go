@@ -19,28 +19,32 @@ func init() {
 			"messh doctor",
 			"messh doctor --json",
 		},
-		Run: func(c *Context) error {
-			paths, err := c.Paths()
-			if err != nil {
-				return err
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			rep := netcheck.Run(ctx, paths)
-			if err := c.Emit(rep, func(w io.Writer) {
-				fmt.Fprintf(w, "messh doctor on %s (%s)", rep.Host, rep.OS)
-				if rep.Program != "" {
-					fmt.Fprintf(w, ", program %s", rep.Program)
-				}
-				fmt.Fprint(w, "\n\n")
-				rep.Render(w)
-			}); err != nil {
-				return err
-			}
-			if n := rep.Count(netcheck.Fail); n > 0 {
-				return fmt.Errorf("%d check(s) failed", n)
-			}
-			return nil
-		},
+		Run: func(c *Context) error { return runNetworkCheck(c, "messh doctor") },
 	})
+}
+
+// runNetworkCheck runs the read-only network diagnostics for `messh doctor`
+// and `messh status --check`; title is the command shown in the human heading.
+func runNetworkCheck(c *Context, title string) error {
+	paths, err := c.Paths()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	rep := netcheck.Run(ctx, paths)
+	if err := c.Emit(rep, func(w io.Writer) {
+		fmt.Fprintf(w, "%s on %s (%s)", title, rep.Host, rep.OS)
+		if rep.Program != "" {
+			fmt.Fprintf(w, ", program %s", rep.Program)
+		}
+		fmt.Fprint(w, "\n\n")
+		rep.Render(w)
+	}); err != nil {
+		return err
+	}
+	if n := rep.Count(netcheck.Fail); n > 0 {
+		return fmt.Errorf("%d check(s) failed", n)
+	}
+	return nil
 }
